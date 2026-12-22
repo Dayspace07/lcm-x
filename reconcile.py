@@ -72,7 +72,9 @@ from .lifecycle_state import (
     COMPACTION_COMMIT_PROOF_METADATA_PREFIX as _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
 )
 from .lifecycle_state import reowned_emission_prefix, reowned_session_rows_key
-from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching, without_host_time
+from .message_content import (
+    HOST_TIME_RE, canonical_value, host_time_end, normalize_content_value, text_content_for_pattern_matching,
+)
 from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
 from .sanitize import _clean_active_assistant_message
 from .store import _normalize_observed_at
@@ -812,12 +814,30 @@ class _ReplayIdentityMemo:
             self.size += size
 
 
-def _without_host_time_on_own_block(message):
-    plain = without_host_time(message)
-    if plain is message or not (_LCM_SUMMARY_PART_HEADER_RE.match(plain["content"]) or plain["content"].startswith(
-            (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX))):
-        return message
-    return plain
+def _sent_at(row, *, stored_row=False):
+    """The row's own clock. One that cannot be read proves nothing, and it must not stop the ingest (R3-3)."""
+    try:
+        return _normalize_observed_at(row.get("observed_at" if stored_row else "timestamp"))
+    except Exception:  # metadata of the host, whatever it holds
+        return None
+
+
+def _own_block_at(text, start) -> bool:
+    """LCM's own block starts here: a summary, or the user's kept objective or task list."""
+    return bool(_LCM_SUMMARY_PART_HEADER_RE.match(text, start)) or text.startswith(
+        (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX), start)
+
+
+def _without_glued_host_time(text, store, session_id):
+    """The person's text behind LCM's own block, without the send time the host showed before it when LCM glued the two.
+    The one row that is left has the block's clock, so the stored row of that text tells whether the time is the host's.
+    With no such row (it is stored as a pointer to its text) there is none the time could tell it apart from."""
+    if not (shown := HOST_TIME_RE.match(text)):
+        return text
+    plain = text[shown.end():]
+    rows = [row for form in (text, plain)
+            for row in store.find_session_rows_by_content(session_id, "user", form, (1 << 63) - 1)]
+    return plain if not rows or any(host_time_end(text, row["observed_at"]) for row in rows) else text
 
 
 class ReconcileMixin:
@@ -1134,6 +1154,8 @@ class ReconcileMixin:
             ):
                 identities.append(None)
                 continue
+            if content is not None and message.get("role") == "user":
+                content = _without_glued_host_time(content, self._store, self._session_id)
             projected = message if content is None else {**message, "content": content}
             identities.append(self._message_replay_identity(
                 projected, strip_carrier=False, allow_pruned_tool_alias=index not in recent_tools))
@@ -1220,14 +1242,30 @@ class ReconcileMixin:
             return override.get("content") if isinstance(override.get("content"), str) else None
         return None
 
-    @staticmethod
-    def _canonical_host_view(raw):
+    _host_sent_at: dict[str, set] = {}  # the user rows of the host's last list: their clocks by text
+
+    def _own_block_without_host_time(self, message):
+        """LCM's own block without the send time a host put before it; every other row as it is. A block that an older
+        version stored behind that time stays the row it was stored as, until the next compaction writes a new block."""
+        text = message.get("content") if isinstance(message, dict) and message.get("role") == "user" else None
+        end = host_time_end(text, _sent_at(message)) if isinstance(text, str) else 0
+        if not end or not _own_block_at(text, end) or self._store.find_session_rows_by_content(
+                self._session_id, "user", text, (1 << 63) - 1, 1):
+            return message
+        return {**message, "content": text[end:]}
+
+    def _canonical_host_view(self, raw):
         """The host's list as LCM reads it: valid Unicode, and LCM's own block without the send time that Hermes
         (``gateway.message_timestamps``) puts before every user row when it loads a chat. Behind that time the block
         reads as the person's words. Every other row keeps its text; ``host_pairs`` leads back to the host's rows."""
         messages = canonical_value(raw)
         if isinstance(messages, list):
-            clean = [_without_host_time_on_own_block(message) for message in messages]
+            sent_at: dict[str, set] = {}
+            for message in messages:
+                if isinstance(message, dict) and message.get("role") == "user" and isinstance(message.get("content"), str):
+                    sent_at.setdefault(message["content"], set()).add(_sent_at(message))
+            self._host_sent_at = sent_at
+            clean = [self._own_block_without_host_time(message) for message in messages]
             if any(new is not old for new, old in zip(clean, messages)):
                 messages = clean
         if messages is raw:
@@ -1390,6 +1428,23 @@ class ReconcileMixin:
         candidates = [row for row in candidates if row[3]] or candidates
         return candidates[0][2] if len({row[2] for row in candidates}) == 1 else None
 
+    def _host_time_end(self, row, *, stored_row=False, text=None) -> int:
+        """Length of the send time the host put before a user row's text (``text``: loaded for a stored pointer), else 0.
+
+        The proof is the row's own clock. A stored row with the very text of a row in the host's list is read as that row
+        is, and one without a clock (its host gave none) by the clock of the host's row that has its words. LCM's own
+        block is no such row: ``_canonical_host_view`` has decided about it."""
+        text = row.get("content") if text is None else text
+        shown = HOST_TIME_RE.match(text) if row.get("role") == "user" and isinstance(text, str) else None
+        if not shown or _own_block_at(text, shown.end()):
+            return 0
+        clocks = self._host_sent_at.get(text) if stored_row else None
+        if clocks is None and (own := _sent_at(row, stored_row=stored_row)) is None and stored_row:
+            clocks = self._host_sent_at.get(text[shown.end():], ())
+        elif clocks is None:
+            clocks = (own,)
+        return max((host_time_end(text, clock) for clock in clocks), default=0)
+
     def _message_replay_identity(
         self, msg: Dict[str, Any], *, stored_row: bool = False, with_host_rewrite: bool = False,
         strip_carrier: bool = True, allow_pruned_tool_alias: bool = True, store=None, hermes_home=None,
@@ -1405,7 +1460,9 @@ class ReconcileMixin:
         Purity relies on the admitted path's helpers reading state only behind the gate's markers: a subclass or
         instance override of _generated_context_carrier_remainder or _survival_projection_source that reads
         state without a marker would need the memo bypassed."""
-        msg = without_host_time(msg, stored_row=stored_row)  # the send time a host shows the model is not the message
+        # The send time a host shows the model is not the message. Taken off before the key: the memo never sees it.
+        if end := self._host_time_end(msg, stored_row=stored_row):
+            msg = {**msg, "content": msg["content"][end:]}
         uncached = ReconcileMixin._message_replay_identity_uncached
         if (with_host_rewrite or store is not None or hermes_home is not None
                 or session_id is not None or conversation_id is not None or type(msg) is not dict
@@ -1497,7 +1554,8 @@ class ReconcileMixin:
         if role == "user" and strip_carrier and not stored_row and callable(carrier_rest):
             glued_row = carrier_rest({"role": "user", "content": content})
             if glued_row is not None:
-                content = glued_row
+                content = _without_glued_host_time(glued_row, self._store if store is None else store,
+                                                   self._session_id if session_id is None else session_id)
         # Strip volatile compaction scaffolding suffixes so identity matching
         # survives compression cycles.  The host appends a task-list annotation
         # to the last user message during context compression; the annotation
@@ -1667,6 +1725,7 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
+                content = content[self._host_time_end(msg, stored_row=stored_row, text=content):]
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
@@ -3439,6 +3498,11 @@ class ReconcileMixin:
                 if _has_lossy_redacted_identity(identity):
                     return None
                 digest = _commit_proof_identity_digest(identity)
+                if digest != target[matched] and (end := self._host_time_end(messages[index - 1])):
+                    # A proof an older version wrote has the host's send time in the person's words (#3774).
+                    timed = (identity[0], messages[index - 1]["content"][:end] + identity[1], *identity[2:])
+                    if _commit_proof_identity_digest(timed) == target[matched]:
+                        digest = target[matched]
                 if digest != target[matched] and matched == len(target) - 1 and _merge_append_cut(
                     identity, lambda head: _commit_proof_identity_digest(proof_identity(head)) == target[matched]
                 ):

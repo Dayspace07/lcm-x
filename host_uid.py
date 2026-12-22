@@ -30,9 +30,9 @@ from .externalize import _is_standalone_externalized_placeholder, extract_extern
 from .host_uid_emit import engine_uid, identity_emit_enabled
 from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes_persisted_output_with_file_stat
 from .message_analysis import _tool_call_id
-from .message_content import host_time_end, normalize_content_value, without_host_time
+from .message_content import host_time_end, normalize_content_value
 from .reconcile import (
-    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
+    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _sent_at, _todo_annotation_span,
 )
 from .reconcile import _EXTERNALIZED_PLACEHOLDER_PREFIX
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
@@ -448,10 +448,8 @@ class HostUidShadowMixin:
         if self._literal_tool_calls(row.get("tool_calls")) != self._literal_tool_calls(
                 self._host_uid_restored(stored, "tool_calls")):
             return False
-        content = normalize_content_value(without_host_time(row).get("content")) or ""
+        content = normalize_content_value(row.get("content")) or ""
         text = self._host_uid_restored(stored, "content") or ""
-        if row.get("role") == "user":
-            text = text[host_time_end(text, stored.get("observed_at")):]
         if content == text:
             return True
         if row.get("role") == "tool":  # a large result is stored as nothing but a pointer to a file of ours
@@ -465,12 +463,16 @@ class HostUidShadowMixin:
             return content == payload["content"]
         if row.get("role") != "user":
             return False
-        texts, rewritten = [text], self._host_rewrite_override_content(stored)
+        pairs, rewritten = [(content, text)], self._host_rewrite_override_content(stored)
         if rewritten is not None:  # what the host made of the prompt later (#498): the same words, edge whitespace apart
             rewritten = self._host_uid_restored({**stored, "content": rewritten}, "content") or ""
-            texts += [rewritten] if rewritten.strip() == text.strip() else []
-        return any(content == text or text and content.startswith(text + "\n\n")
-                   and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2) for text in texts)
+            pairs += [(content, rewritten)] if rewritten.strip() == text.strip() else []
+        # The host may show each row's own send time before its text; one the row's clock does not prove is the person's.
+        sent_at = _sent_at(row)
+        kept_at = sent_at if stored.get("observed_at") is None else stored["observed_at"]
+        pairs += [(new[host_time_end(new, sent_at):], old[host_time_end(old, kept_at):]) for new, old in pairs]
+        return any(new == old or old and new.startswith(old + "\n\n")
+                   and _WHOLE_TASK_LIST_RE.fullmatch(new, len(old) + 2) for new, old in pairs)
 
     def _host_uid_own_block(self, message) -> bool:
         """LCM's own summary block and nothing else: no row of the host in it, no summary twice (then one is quoted).

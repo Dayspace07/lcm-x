@@ -1,11 +1,13 @@
 """A host that prefixes user rows with their send time (Hermes ``gateway.message_timestamps``) also prefixes LCM's own
 summary block when it loads the chat anew: LCM hands that block over as a user row without the host's summary flag. The
 block must stay generated context. Stored as a user message, the next summary reads LCM's own text as the person's words."""
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from shutil import copytree
 
 import pytest
 
-from hermes_lcm import host_uid_emit
+from hermes_lcm import host_uid, host_uid_emit, message_content, reconcile
 
 from tests.test_issue_1674_known_ids import Chat, deepcopy, lived, loaded, opened, stored
 from tests.test_issue_581_582_store_complete_survival import summaries as summaries
@@ -113,3 +115,115 @@ def test_the_prompt_is_stored_once_when_the_host_takes_its_time_off_after_the_tu
             added = [r[1] for r in stored(engine)[before:]]
         assert len([c for c in added if f"lamp {number}" in str(c)]) == 2, added
         rows = [*rows, prompt, {k: v for k, v in answer.items() if k != "timestamp"}]
+
+
+@contextmanager
+def an_older_version(monkeypatch):
+    """LCM before it knew the host's time: a row is the text the host sent, time included."""
+    with monkeypatch.context() as old:
+        for module in (host_uid, reconcile):
+            old.setattr(module, "host_time_end", lambda *_: 0, raising=False)
+        old.setattr(reconcile, "_without_glued_host_time", lambda text, *_: text, raising=False)
+        yield
+
+
+@pytest.mark.parametrize("times", [True, False], ids=["times still on", "times turned off"])
+def test_rows_an_older_version_stored_behind_a_time_are_not_stored_again(tmp_path, summaries, monkeypatch, times):
+    """After the upgrade the same rows come back with the time or, once the person turned the setting off, without it."""
+    chat, path = Chat(), tmp_path / "chat"
+    lived(path, chat)
+    rows = [*loaded(chat.rows[:-2]), chat.row("asked", "user")]
+    with an_older_version(monkeypatch), opened(path) as engine:
+        engine.ingest(deepcopy(stamped(rows)))
+        old = stored(engine)
+    behind_a_time = [r[1] for r in old if r[0] == "user" and str(r[1]).startswith("[Mon ")]
+    assert any("Summary (d" in text for text in behind_a_time) and any("] asked" in text for text in behind_a_time)
+    rows += [*loaded([chat.row("asked-answer", "assistant")]), chat.row("after", "user")]
+    for _load in range(2):
+        with opened(path) as engine:
+            engine.ingest(deepcopy(stamped(rows) if times else rows))
+            now = stored(engine)
+    assert now[:len(old)] == old  # what is stored stays as it is: this repairs nothing
+    assert [r[0] for r in now[len(old):]] == ["assistant", "user"], now[len(old):]
+
+
+class BrokenClock(dict):
+    def get(self, key, default=None):
+        if key == "timestamp":
+            raise RuntimeError("the host cannot read its clock")
+        return super().get(key, default)
+
+
+@pytest.mark.parametrize("sent_at", ["missing", None, "soon", 0.0, 1_790_000_001.25, True, float("nan"), "raises"])
+def test_a_time_that_the_row_does_not_prove_changes_nothing(tmp_path, summaries, monkeypatch, sent_at):
+    """No ``timestamp`` that can be read, or one of another second: every row is read as before, with the time as part of
+    its text. Nothing is dropped; LCM's own block is then still stored as a user row, as it was."""
+    chat = Chat()
+    lived(tmp_path / "chat", chat)
+    rows = [*loaded(chat.rows[:-2]), chat.row("asked", "user")]
+    sent = [{k: v for k, v in row.items() if k != "timestamp"} for row in stamped(rows)]
+    if sent_at != "missing":
+        sent = [(BrokenClock if sent_at == "raises" else dict)(row, timestamp=sent_at) if row["role"] == "user" else row
+                for row in sent]
+
+    def loads(path):
+        copytree(tmp_path / "chat", path)
+        for _load in range(2):
+            with opened(path) as engine:
+                engine.ingest(deepcopy(sent))
+                yield stored(engine)
+
+    now = list(loads(tmp_path / "now"))
+    assert {row["content"] for row in sent if "Summary (d" in str(row["content"]) or row is sent[-1]} <= {r[1] for r in now[0]}
+    with an_older_version(monkeypatch):
+        assert list(loads(tmp_path / "older")) == now
+
+
+def test_a_send_time_that_comes_as_text_proves_the_time_too(tmp_path, summaries):
+    """LCM keeps a ``timestamp`` in ISO form as the same number, so it must read it the same way here."""
+    chat, path = Chat(), tmp_path / "chat"
+    lived(path, chat)
+    sent = stamped([*loaded(chat.rows[:-2]), chat.row("asked", "user")])
+    for row in sent:
+        if "timestamp" in row:
+            row["timestamp"] = datetime.fromtimestamp(row["timestamp"], timezone.utc).isoformat()
+    for again in (False, True):
+        with opened(path) as engine:
+            before = len(stored(engine))
+            engine.ingest(deepcopy(sent))
+            added = [r[1] for r in stored(engine)[before:] if r[0] == "user"]
+        assert ["] asked" in text for text in added] == ([] if again else [True]), added
+
+
+@pytest.mark.parametrize("shown, proven", [
+    ("[Mon 2026-09-21 14:13:20 UTC] ", True),
+    ("[Mon 2026-09-21 16:13:20 CEST] ", True),
+    ("[Mon 2026-09-21 19:58:20 +0545] ", True),
+    ("[Tue 2026-09-22 04:13:20 +14] ", True),
+    ("[Mon 2026-09-21 14:13:21 UTC] ", False),  # another second
+    ("[Mon 2026-09-21 14:14:20 UTC] ", False),  # another minute
+    ("[Sun 2026-09-20 14:13:20 UTC] ", False),  # another day: no time zone is that far
+    ("[Mon 2026-13-21 14:13:20 UTC] ", False),
+    ("on [Mon 2026-09-21 14:13:20 UTC] ", False),
+])
+def test_what_proves_a_time(shown, proven):
+    assert message_content.host_time_end(shown + "disk full", 1_790_000_000.25) == (len(shown) if proven else 0)
+
+
+PASTED = "[Mon 2026-09-21 10:00:00 UTC] disk full", "[Mon 2026-09-21 11:00:00 UTC] disk full", "disk full"
+
+
+@pytest.mark.parametrize("show", [stamped, list], ids=["times on", "no times"])
+@pytest.mark.parametrize("first, then", [(0, 1), (0, 2), (2, 0)])
+def test_a_pasted_time_is_never_taken_for_the_hosts(tmp_path, summaries, show, first, then):
+    """A line from a log, taken back and sent again with another time: the time is all that is new, and it is the person's."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    rows = loaded([row for number in range(3) for row in chat.turn(f"t{number}")])
+    for at, text in enumerate((PASTED[first], PASTED[then])):
+        pasted = chat.row(f"pasted-{at}", "user", text)
+        for _load in range(2):
+            with opened(path) as engine:
+                engine.ingest(deepcopy(show([*rows, pasted])))
+                said = [str(r[1]) for r in stored(engine) if "disk full" in str(r[1])]
+        assert len(said) == at + 1 and said[at].endswith(text), said
