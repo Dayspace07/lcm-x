@@ -8,7 +8,9 @@ use deliberate normalization.
 
 from __future__ import annotations
 
+import calendar
 import json
+import math
 import re
 from typing import Any
 
@@ -16,6 +18,38 @@ _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _MULTIMODAL_IMAGE_PART_TYPES = {"image", "image_url"}
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+# ``[Tue 2026-12-22 02:23:39 GMT] ``: what Hermes puts before a user row it sends (``gateway.message_timestamps``).
+_HOST_TIME_RE = re.compile(
+    r"\[[A-Z][a-z]{2} (\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(?: [A-Za-z0-9_+\-/:]+)?\] ")
+_MAX_UTC_OFFSET_S = 14 * 3600
+
+
+def host_time_end(content: Any, sent_at: Any) -> int:
+    """Length of the send time a host put before a user row's text, else 0.
+
+    The host renders the row's own time, so the proof is that time: the wall clock in the text and ``sent_at`` (the row's
+    ``timestamp``, a stored row's ``observed_at``) are the same second, a time zone (whole quarter hours) apart. A time a
+    person typed or quoted does not name the second in which that very message was sent.
+    """
+    if not isinstance(content, str) or not content.startswith("[") or isinstance(sent_at, bool):
+        return 0
+    if not isinstance(sent_at, (int, float)) or not (match := _HOST_TIME_RE.match(content)):
+        return 0
+    try:
+        offset = calendar.timegm((*map(int, match.groups()), 0, 0, 0)) - math.floor(sent_at)
+    except (ValueError, OverflowError):
+        return 0
+    return match.end() if offset % 900 == 0 and abs(offset) <= _MAX_UTC_OFFSET_S else 0
+
+
+def without_host_time(message: Any, *, stored_row: bool = False) -> Any:
+    """The same row without the host's send time before its text; the row itself when there is none."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return message
+    end = host_time_end(message.get("content"), message.get("observed_at" if stored_row else "timestamp"))
+    return {**message, "content": message["content"][end:]} if end else message
 
 
 def canonical_text(text: str) -> str:

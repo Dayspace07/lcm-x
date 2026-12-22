@@ -30,7 +30,7 @@ from .externalize import _is_standalone_externalized_placeholder, extract_extern
 from .host_uid_emit import engine_uid, identity_emit_enabled
 from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes_persisted_output_with_file_stat
 from .message_analysis import _tool_call_id
-from .message_content import normalize_content_value
+from .message_content import host_time_end, normalize_content_value, without_host_time
 from .reconcile import (
     _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
 )
@@ -448,8 +448,10 @@ class HostUidShadowMixin:
         if self._literal_tool_calls(row.get("tool_calls")) != self._literal_tool_calls(
                 self._host_uid_restored(stored, "tool_calls")):
             return False
-        content = normalize_content_value(row.get("content")) or ""
+        content = normalize_content_value(without_host_time(row).get("content")) or ""
         text = self._host_uid_restored(stored, "content") or ""
+        if row.get("role") == "user":
+            text = text[host_time_end(text, stored.get("observed_at")):]
         if content == text:
             return True
         if row.get("role") == "tool":  # a large result is stored as nothing but a pointer to a file of ours

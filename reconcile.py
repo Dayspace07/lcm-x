@@ -72,7 +72,8 @@ from .lifecycle_state import (
     COMPACTION_COMMIT_PROOF_METADATA_PREFIX as _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
 )
 from .lifecycle_state import reowned_emission_prefix, reowned_session_rows_key
-from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching
+from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching, without_host_time
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
 from .sanitize import _clean_active_assistant_message
 from .store import _normalize_observed_at
 from .survival_codec import _PROJECTED_PREFIX
@@ -811,6 +812,14 @@ class _ReplayIdentityMemo:
             self.size += size
 
 
+def _without_host_time_on_own_block(message):
+    plain = without_host_time(message)
+    if plain is message or not (_LCM_SUMMARY_PART_HEADER_RE.match(plain["content"]) or plain["content"].startswith(
+            (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX))):
+        return message
+    return plain
+
+
 class ReconcileMixin:
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
@@ -1213,7 +1222,14 @@ class ReconcileMixin:
 
     @staticmethod
     def _canonical_host_view(raw):
+        """The host's list as LCM reads it: valid Unicode, and LCM's own block without the send time that Hermes
+        (``gateway.message_timestamps``) puts before every user row when it loads a chat. Behind that time the block
+        reads as the person's words. Every other row keeps its text; ``host_pairs`` leads back to the host's rows."""
         messages = canonical_value(raw)
+        if isinstance(messages, list):
+            clean = [_without_host_time_on_own_block(message) for message in messages]
+            if any(new is not old for new, old in zip(clean, messages)):
+                messages = clean
         if messages is raw:
             return messages, {}
         pairs = tuple((original, clean) for original, clean in zip(raw, messages) if original is not clean)
@@ -1389,6 +1405,7 @@ class ReconcileMixin:
         Purity relies on the admitted path's helpers reading state only behind the gate's markers: a subclass or
         instance override of _generated_context_carrier_remainder or _survival_projection_source that reads
         state without a marker would need the memo bypassed."""
+        msg = without_host_time(msg, stored_row=stored_row)  # the send time a host shows the model is not the message
         uncached = ReconcileMixin._message_replay_identity_uncached
         if (with_host_rewrite or store is not None or hermes_home is not None
                 or session_id is not None or conversation_id is not None or type(msg) is not dict
