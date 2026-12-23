@@ -156,6 +156,7 @@ class ForegroundBudget:
 
     catchup_open = catchup_ended = False
     summary_reply_rejected = False
+    as_shown = None  # #3774: ReconcileMixin._way_back() of this pass, when a row was not read as the host shows it
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
                  host_hard: float = float("inf")):
